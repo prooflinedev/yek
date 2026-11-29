@@ -59,6 +59,37 @@ pub fn is_text_file(path: &Path, user_binary_extensions: &[String]) -> io::Resul
     Ok(inspect(&buf) != ContentType::BINARY)
 }
 
+/// Gather last-commit times for every input directory that lives in a Git repo.
+///
+/// Git reports paths relative to the repository root, while files are later
+/// processed relative to each input path. Keying by canonical absolute path
+/// lets the two meet regardless of which subdirectory the user passed in.
+fn collect_commit_times(config: &YekConfig) -> HashMap<String, u64> {
+    let max_commits = config.max_git_depth.try_into().unwrap_or(0);
+    config
+        .input_paths
+        .par_iter()
+        .filter_map(|path_str| {
+            let input_dir = Path::new(path_str);
+            if !input_dir.is_dir() {
+                return None;
+            }
+            // An absolute path lets repo discovery walk up from a subdirectory.
+            let input_dir = input_dir.canonicalize().ok()?;
+            let (repo_root, times) =
+                priority::get_recent_commit_times_with_root(&input_dir, max_commits)?;
+            let repo_root = repo_root.canonicalize().unwrap_or(repo_root);
+            Some(
+                times
+                    .into_iter()
+                    .map(|(rel, time)| (repo_root.join(rel).to_string_lossy().into_owned(), time))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .flatten()
+        .collect()
+}
+
 /// Main entrypoint for serialization, used by CLI and tests
 pub fn serialize_repo(config: &YekConfig) -> Result<(String, Vec<ProcessedFile>)> {
     // Validate input paths and warn about non-existent ones
@@ -79,25 +110,9 @@ pub fn serialize_repo(config: &YekConfig) -> Result<(String, Vec<ProcessedFile>)
         }
     }
 
-    // Gather commit times from each input path that is a directory
-    let combined_commit_times = config
-        .input_paths
-        .par_iter()
-        .filter_map(|path_str| {
-            let repo_path = Path::new(path_str);
-            if repo_path.is_dir() {
-                priority::get_recent_commit_times_git2(
-                    repo_path,
-                    config.max_git_depth.try_into().unwrap_or(0),
-                )
-            } else {
-                None
-            }
-        })
-        .flatten()
-        .collect::<HashMap<String, u64>>();
+    let combined_commit_times = collect_commit_times(config);
 
-    // Compute a recentness-based boost
+    // Compute a recentness-based boost, keyed by canonical absolute file path
     let recentness_boost =
         compute_recentness_boost(&combined_commit_times, config.git_boost_max.unwrap_or(100));
 

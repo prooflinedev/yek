@@ -213,12 +213,13 @@ jobs:
 
       - name: Run benchmarks
         run: |
-          git fetch origin ${{ github.base_ref }}
-          git checkout ${{ github.base_ref }}
+          # Check out by SHA: the PR branch does not exist in this repo for
+          # fork PRs, and a tag named like the base branch would shadow it.
+          git checkout --detach ${{ github.event.pull_request.base.sha }}
           cargo bench --bench serialization --no-run
           cargo bench --bench serialization -- --save-baseline ${{ github.base_ref }} '${{ matrix.benchmark_group.group }}/'
 
-          git checkout ${{ github.head_ref }}
+          git checkout --detach ${{ github.sha }}
           cargo bench --bench serialization --no-run
           cargo bench --bench serialization -- --baseline ${{ github.base_ref }} --noise-threshold 2 '${{ matrix.benchmark_group.group }}/' > benchmark_results.md
           echo "## Benchmark Results for ${{ matrix.benchmark_group.name }}" >> $GITHUB_STEP_SUMMARY
@@ -260,9 +261,10 @@ jobs:
       # --- Base Branch Coverage ---
       - name: Fetch and check out base branch
         if: github.event_name == 'pull_request'
+        # Check out by SHA: the PR branch does not exist in this repo for
+        # fork PRs, and a tag named like the base branch would shadow it.
         run: |
-          git fetch origin ${{ github.base_ref }}
-          git checkout ${{ github.base_ref }}
+          git checkout --detach ${{ github.event.pull_request.base.sha }}
 
       - name: Build + Test coverage on base
         if: github.event_name == 'pull_request'
@@ -294,7 +296,7 @@ jobs:
       - name: Check out head branch (PR)
         if: github.event_name == 'pull_request'
         run: |
-          git checkout ${{ github.head_ref }}
+          git checkout --detach ${{ github.sha }}
 
       - name: Build + Test coverage on PR
         run: |

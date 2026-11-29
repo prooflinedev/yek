@@ -222,6 +222,104 @@ mod priority_tests {
         assert!(times.contains_key("file2.txt"));
     }
 
+    const DATE_2020: &str = "2020-01-01T00:00:00+0000";
+    const DATE_2022: &str = "2022-01-01T00:00:00+0000";
+    const DATE_2024: &str = "2024-01-01T00:00:00+0000";
+    const UNIX_2020: u64 = 1_577_836_800;
+    const UNIX_2022: u64 = 1_640_995_200;
+    const UNIX_2024: u64 = 1_704_067_200;
+
+    /// Runs git in `repo` with a fixed identity and author/commit date.
+    fn git_at(repo: &std::path::Path, args: &[&str], date: &str) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {:?} failed", args);
+    }
+
+    fn commit_all(repo: &std::path::Path, date: &str) {
+        git_at(repo, &["add", "-A"], date);
+        git_at(repo, &["commit", "-q", "-m", date], date);
+    }
+
+    #[test]
+    fn commit_time_is_when_the_file_last_changed_not_the_head_commit() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git_at(repo, &["init", "-q"], DATE_2020);
+        fs::write(repo.join("old.txt"), "old").unwrap();
+        commit_all(repo, DATE_2020);
+        fs::write(repo.join("new.txt"), "new").unwrap();
+        commit_all(repo, DATE_2024);
+
+        let times = get_recent_commit_times_git2(repo, 100).unwrap();
+
+        assert_eq!(times.get("old.txt"), Some(&UNIX_2020));
+        assert_eq!(times.get("new.txt"), Some(&UNIX_2024));
+    }
+
+    #[test]
+    fn commit_time_follows_the_latest_modification_of_a_file() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git_at(repo, &["init", "-q"], DATE_2020);
+        fs::create_dir(repo.join("src")).unwrap();
+        fs::write(repo.join("src/edited.rs"), "v1").unwrap();
+        fs::write(repo.join("untouched.txt"), "same").unwrap();
+        commit_all(repo, DATE_2020);
+        fs::write(repo.join("src/edited.rs"), "v2").unwrap();
+        commit_all(repo, DATE_2022);
+
+        let times = get_recent_commit_times_git2(repo, 100).unwrap();
+
+        assert_eq!(times.get("src/edited.rs"), Some(&UNIX_2022));
+        assert_eq!(times.get("untouched.txt"), Some(&UNIX_2020));
+    }
+
+    #[test]
+    fn deleted_files_get_no_commit_time() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git_at(repo, &["init", "-q"], DATE_2020);
+        fs::write(repo.join("kept.txt"), "kept").unwrap();
+        fs::write(repo.join("gone.txt"), "gone").unwrap();
+        commit_all(repo, DATE_2020);
+        fs::remove_file(repo.join("gone.txt")).unwrap();
+        commit_all(repo, DATE_2024);
+
+        let times = get_recent_commit_times_git2(repo, 100).unwrap();
+
+        assert_eq!(times.get("kept.txt"), Some(&UNIX_2020));
+        assert!(
+            !times.contains_key("gone.txt"),
+            "a deleted file must not get the deleting commit's time"
+        );
+    }
+
+    #[test]
+    fn files_changed_only_before_the_commit_window_are_left_out() {
+        let dir = tempdir().unwrap();
+        let repo = dir.path();
+        git_at(repo, &["init", "-q"], DATE_2020);
+        fs::write(repo.join("ancient.txt"), "a").unwrap();
+        commit_all(repo, DATE_2020);
+        fs::write(repo.join("recent.txt"), "r").unwrap();
+        commit_all(repo, DATE_2024);
+
+        let times = get_recent_commit_times_git2(repo, 1).unwrap();
+
+        assert_eq!(times.get("recent.txt"), Some(&UNIX_2024));
+        assert!(!times.contains_key("ancient.txt"));
+    }
+
     #[test]
     fn test_get_recent_commit_times_empty_repo() {
         let dir = tempdir().unwrap();
@@ -728,4 +826,45 @@ fn test_get_recent_commit_times_git_with_submodules() {
     let times = get_recent_commit_times_git2(repo_path, 100);
     // Should handle repos with submodules configuration
     assert!(times.is_none() || times.unwrap().is_empty());
+}
+
+mod compiled_priority_rules_tests {
+    use yek::priority::{get_file_priority, CompiledPriorityRules, PriorityRule};
+
+    fn rule(pattern: &str, score: i32) -> PriorityRule {
+        PriorityRule {
+            pattern: pattern.to_string(),
+            score,
+        }
+    }
+
+    #[test]
+    fn sums_scores_of_every_matching_rule() {
+        let compiled = CompiledPriorityRules::new(&[rule("^src/", 5), rule(r"\.rs$", 10)]);
+
+        assert_eq!(compiled.score("src/main.rs"), 15);
+        assert_eq!(compiled.score("src/README.md"), 5);
+        assert_eq!(compiled.score("docs/guide.md"), 0);
+    }
+
+    #[test]
+    fn skips_rules_with_invalid_patterns() {
+        let compiled = CompiledPriorityRules::new(&[rule("[unclosed", 99), rule("main", 1)]);
+
+        assert_eq!(compiled.score("main.rs"), 1);
+    }
+
+    #[test]
+    fn matches_uncompiled_scoring_for_the_same_rules() {
+        let rules = [rule("^src/", 5), rule(r"\.rs$", 10), rule("test", -3)];
+        let compiled = CompiledPriorityRules::new(&rules);
+
+        for path in ["src/main.rs", "tests/test_x.rs", "README.md", "src/test.md"] {
+            assert_eq!(
+                compiled.score(path),
+                get_file_priority(path, &rules),
+                "{path}"
+            );
+        }
+    }
 }

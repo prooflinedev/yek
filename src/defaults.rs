@@ -158,3 +158,6 @@ pub const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
 ];
 
 pub const DEFAULT_OUTPUT_TEMPLATE: &str = ">>>> FILE_PATH\nFILE_CONTENT";
+
+/// Number of most recent commits scanned for the Git recency boost.
+pub const DEFAULT_MAX_GIT_DEPTH: i32 = 100;

@@ -1,7 +1,10 @@
 use git2;
 use regex;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use tracing::debug;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -10,18 +13,47 @@ pub struct PriorityRule {
     pub score: i32,
 }
 
+/// Priority rules with their patterns compiled once, for scoring many files.
+///
+/// Rules whose pattern is not a valid regex are skipped, matching
+/// [`get_file_priority`].
+#[derive(Debug, Clone)]
+pub struct CompiledPriorityRules {
+    rules: Vec<(regex::Regex, i32)>,
+}
+
+impl CompiledPriorityRules {
+    pub fn new(rules: &[PriorityRule]) -> Self {
+        let rules = rules
+            .iter()
+            .filter_map(|rule| match regex::Regex::new(&rule.pattern) {
+                Ok(re) => Some((re, rule.score)),
+                Err(e) => {
+                    debug!("Skipping invalid priority pattern {:?}: {e}", rule.pattern);
+                    None
+                }
+            })
+            .collect();
+        Self { rules }
+    }
+
+    /// Sum of the scores of every rule whose pattern matches `path`.
+    pub fn score(&self, path: &str) -> i32 {
+        self.rules
+            .iter()
+            .filter(|(re, _)| re.is_match(path))
+            .map(|(_, score)| score)
+            .sum()
+    }
+}
+
 /// Determine final priority of a file by scanning the priority list
 /// in descending order of score.
+///
+/// Compiles every pattern on each call; when scoring many files, build a
+/// [`CompiledPriorityRules`] once instead.
 pub fn get_file_priority(path: &str, rules: &[PriorityRule]) -> i32 {
-    let mut priority = 0;
-    for rule in rules {
-        if let Ok(re) = regex::Regex::new(&rule.pattern) {
-            if re.is_match(path) {
-                priority += rule.score;
-            }
-        }
-    }
-    priority
+    CompiledPriorityRules::new(rules).score(path)
 }
 
 /// Calculate file priority including category-based offset
@@ -30,8 +62,21 @@ pub fn get_file_priority_with_category(
     rules: &[PriorityRule],
     category_weights: &crate::category::CategoryWeights,
 ) -> (i32, crate::category::FileCategory) {
+    get_compiled_file_priority_with_category(
+        path,
+        &CompiledPriorityRules::new(rules),
+        category_weights,
+    )
+}
+
+/// Like [`get_file_priority_with_category`], with the rules compiled up front.
+pub fn get_compiled_file_priority_with_category(
+    path: &str,
+    rules: &CompiledPriorityRules,
+    category_weights: &crate::category::CategoryWeights,
+) -> (i32, crate::category::FileCategory) {
     let category = crate::category::categorize_file(path);
-    let rule_priority = get_file_priority(path, rules);
+    let rule_priority = rules.score(path);
     let category_offset = category_weights.get_offset(category);
     let total_priority = rule_priority + category_offset;
 
@@ -96,11 +141,21 @@ pub fn compute_recentness_boost(
 /// Get the commit time of the most recent change to each file using git2.
 /// Returns a map from file path (relative to the repo root) → last commit Unix time.
 /// If Git or .git folder is missing, returns None instead of erroring.
-/// Only considers up to `max_commits` most recent commits.
+/// Only considers up to `max_commits` most recent commits; files not changed
+/// within that window are left out of the map.
 pub fn get_recent_commit_times_git2(
     repo_path: &Path,
     max_commits: usize,
 ) -> Option<HashMap<String, u64>> {
+    get_recent_commit_times_with_root(repo_path, max_commits).map(|(_, times)| times)
+}
+
+/// Like [`get_recent_commit_times_git2`], but also returns the repository's
+/// working-directory root, which the returned paths are relative to.
+pub fn get_recent_commit_times_with_root(
+    repo_path: &Path,
+    max_commits: usize,
+) -> Option<(PathBuf, HashMap<String, u64>)> {
     // Walk up until you find a .git folder but not higher than the base of the given repo_path
     let mut current_path = repo_path.to_path_buf();
     while current_path.components().count() > 1 {
@@ -135,7 +190,9 @@ pub fn get_recent_commit_times_git2(
     }
     revwalk.set_sorting(git2::Sort::TIME).ok()?;
 
-    let mut commit_times = HashMap::new();
+    // The newest commit touching a path decides its entry; `None` marks a
+    // path whose newest change was a deletion, so older commits can't revive it.
+    let mut latest_change: HashMap<String, Option<u64>> = HashMap::new();
     for oid_result in revwalk.take(max_commits) {
         let oid = match oid_result {
             Ok(oid) => oid,
@@ -160,18 +217,32 @@ pub fn get_recent_commit_times_git2(
             }
         };
 
-        let time = commit.time().seconds() as u64;
-        tree.walk(git2::TreeWalkMode::PreOrder, |root, entry| {
-            if let Some(name) = entry.name() {
-                if entry.kind() == Some(git2::ObjectType::Blob) {
-                    let full_path = format!("{}{}", root, name);
-                    commit_times.entry(full_path).or_insert(time);
-                }
+        // Only the files this commit actually changed get its time. Walking the
+        // whole tree instead would stamp every file in HEAD with HEAD's time.
+        let parent_tree = commit.parent(0).ok().and_then(|p| p.tree().ok());
+        let diff = match repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None) {
+            Ok(diff) => diff,
+            Err(e) => {
+                debug!("Failed to diff commit {:?}: {:?}", oid, e);
+                continue;
             }
-            git2::TreeWalkResult::Ok
-        })
-        .ok()?;
+        };
+
+        let time = commit.time().seconds() as u64;
+        for delta in diff.deltas() {
+            let deleted = delta.status() == git2::Delta::Deleted;
+            if let Some(path) = delta.new_file().path() {
+                latest_change
+                    .entry(path.to_string_lossy().into_owned())
+                    .or_insert((!deleted).then_some(time));
+            }
+        }
     }
 
-    Some(commit_times)
+    let commit_times = latest_change
+        .into_iter()
+        .filter_map(|(path, time)| time.map(|t| (path, t)))
+        .collect();
+    let repo_root = repo.workdir()?.to_path_buf();
+    Some((repo_root, commit_times))
 }

@@ -6,7 +6,10 @@ use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::{fs, path::Path, process::Command, str::FromStr, time::UNIX_EPOCH};
 
 use crate::{
-    defaults::{BINARY_FILE_EXTENSIONS, DEFAULT_IGNORE_PATTERNS, DEFAULT_OUTPUT_TEMPLATE},
+    defaults::{
+        BINARY_FILE_EXTENSIONS, DEFAULT_IGNORE_PATTERNS, DEFAULT_MAX_GIT_DEPTH,
+        DEFAULT_OUTPUT_TEMPLATE,
+    },
     priority::PriorityRule,
 };
 
@@ -143,7 +146,7 @@ impl Default for YekConfig {
             stream: false,
             token_mode: false,
             output_file_full_path: None,
-            max_git_depth: 100,
+            max_git_depth: DEFAULT_MAX_GIT_DEPTH,
         }
     }
 }
@@ -207,6 +210,7 @@ impl YekConfig {
         let (mut cfg, config_path, _config_format) = YekConfig::parse_info();
 
         cfg.apply_config_bool_overrides(config_path.as_deref());
+        cfg.apply_config_scalar_defaults(config_path.as_deref());
 
         // Handle version flag
         if cfg.version {
@@ -324,6 +328,31 @@ impl YekConfig {
         self.line_numbers |= config_bool(&settings, "line_numbers", "line-numbers");
         self.tree_header |= config_bool(&settings, "tree_header", "tree-header");
         self.tree_only |= config_bool(&settings, "tree_only", "tree-only");
+    }
+
+    /// clap-config-file ignores `default_value` on config-only scalar fields and
+    /// falls back to `Default::default()` (0). For `max_git_depth` that means
+    /// reading zero commits, which silently disables the Git recency boost.
+    /// Restore the documented default unless the config file sets a value.
+    fn apply_config_scalar_defaults(&mut self, config_path: Option<&Path>) {
+        let configured_depth = config_path
+            .and_then(|path| {
+                ::config::Config::builder()
+                    .add_source(::config::File::from(path).required(false))
+                    .build()
+                    .ok()
+            })
+            .and_then(|settings| {
+                settings
+                    .get_int("max_git_depth")
+                    .or_else(|_| settings.get_int("max-git-depth"))
+                    .ok()
+            });
+
+        self.max_git_depth = match configured_depth {
+            Some(depth) => i32::try_from(depth).unwrap_or(i32::MAX),
+            None => DEFAULT_MAX_GIT_DEPTH,
+        };
     }
 
     /// Compute a quick checksum for the input paths (files and directories).
@@ -737,5 +766,45 @@ mod bool_config_tests {
         cfg.apply_config_bool_overrides(Some(&path));
 
         assert!(!cfg.json && !cfg.debug && !cfg.line_numbers && !cfg.tree_header && !cfg.tree_only);
+    }
+}
+
+#[cfg(test)]
+mod scalar_default_tests {
+    use super::*;
+
+    fn depth_after_defaults(config_path: Option<&Path>) -> i32 {
+        let mut cfg = YekConfig {
+            max_git_depth: 0, // what clap-config-file yields when the key is absent
+            ..YekConfig::default()
+        };
+        cfg.apply_config_scalar_defaults(config_path);
+        cfg.max_git_depth
+    }
+
+    #[test]
+    fn max_git_depth_defaults_to_100_without_a_config_file() {
+        assert_eq!(depth_after_defaults(None), DEFAULT_MAX_GIT_DEPTH);
+    }
+
+    #[test]
+    fn max_git_depth_defaults_to_100_when_config_omits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("yek.yaml");
+        fs::write(&path, "json: false\n").unwrap();
+
+        assert_eq!(depth_after_defaults(Some(&path)), DEFAULT_MAX_GIT_DEPTH);
+    }
+
+    #[test]
+    fn max_git_depth_from_config_is_respected_in_either_key_style() {
+        let dir = tempfile::tempdir().unwrap();
+        let snake = dir.path().join("snake.yaml");
+        let kebab = dir.path().join("kebab.toml");
+        fs::write(&snake, "max_git_depth: 0\n").unwrap();
+        fs::write(&kebab, "max-git-depth = 7\n").unwrap();
+
+        assert_eq!(depth_after_defaults(Some(&snake)), 0);
+        assert_eq!(depth_after_defaults(Some(&kebab)), 7);
     }
 }
