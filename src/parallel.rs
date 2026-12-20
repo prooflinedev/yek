@@ -1,6 +1,7 @@
 use crate::{
     models::{InputConfig, OutputConfig, ProcessedFile, ProcessingConfig},
     pipeline::ProcessingContext,
+    priority::CompiledPriorityRules,
 };
 use anyhow::{anyhow, Result};
 use content_inspector::{inspect, ContentType};
@@ -19,13 +20,16 @@ use tracing::debug;
 pub struct ParallelFileProcessor {
     context: Arc<ProcessingContext>,
     file_counter: Arc<Mutex<HashMap<i32, usize>>>,
+    compiled_rules: CompiledPriorityRules,
 }
 
 impl ParallelFileProcessor {
     pub fn new(context: ProcessingContext) -> Self {
+        let compiled_rules = CompiledPriorityRules::new(&context.processing_config.priority_rules);
         Self {
             context: Arc::new(context),
             file_counter: Arc::new(Mutex::new(HashMap::new())),
+            compiled_rules,
         }
     }
 
@@ -308,16 +312,7 @@ impl ParallelFileProcessor {
     /// Calculate priority for a file (legacy method for backward compatibility)
     #[allow(dead_code)]
     fn calculate_priority(&self, rel_path: &str) -> i32 {
-        let mut priority = 0;
-
-        // Apply priority rules
-        for rule in &self.context.processing_config.priority_rules {
-            if let Ok(regex) = regex::Regex::new(&rule.pattern) {
-                if regex.is_match(rel_path) {
-                    priority += rule.score;
-                }
-            }
-        }
+        let mut priority = self.compiled_rules.priority(rel_path);
 
         // Apply git boost if available
         if let Some(commit_time) = self.context.repository_info.commit_times.get(rel_path) {
@@ -337,14 +332,10 @@ impl ParallelFileProcessor {
         &self,
         rel_path: &str,
     ) -> (i32, crate::category::FileCategory) {
-        use crate::priority::get_file_priority_with_category;
-
-        // Get base priority from rules and category
-        let (mut priority, category) = get_file_priority_with_category(
-            rel_path,
-            &self.context.processing_config.priority_rules,
-            &self.context.processing_config.category_weights,
-        );
+        // Get base priority from pre-compiled rules and category
+        let (mut priority, category) = self
+            .compiled_rules
+            .priority_with_category(rel_path, &self.context.processing_config.category_weights);
 
         // Apply git boost if available
         if let Some(commit_time) = self.context.repository_info.commit_times.get(rel_path) {
