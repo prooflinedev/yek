@@ -10,18 +10,63 @@ pub struct PriorityRule {
     pub score: i32,
 }
 
+/// Pre-compiled priority rules so regexes are compiled once instead of once per file.
+#[derive(Debug, Clone, Default)]
+pub struct CompiledPriorityRules {
+    rules: Vec<(regex::Regex, i32)>,
+}
+
+impl CompiledPriorityRules {
+    /// Compile all valid regex rules; invalid patterns are skipped, matching `get_file_priority`.
+    pub fn new(rules: &[PriorityRule]) -> Self {
+        let compiled = rules
+            .iter()
+            .filter_map(|rule| {
+                regex::Regex::new(&rule.pattern)
+                    .ok()
+                    .map(|re| (re, rule.score))
+            })
+            .collect();
+        Self { rules: compiled }
+    }
+
+    /// Sum scores for every compiled rule that matches `path`.
+    pub fn priority(&self, path: &str) -> i32 {
+        self.rules
+            .iter()
+            .filter(|(re, _)| re.is_match(path))
+            .map(|(_, score)| *score)
+            .sum()
+    }
+
+    /// Calculate file priority including category-based offset using pre-compiled rules.
+    pub fn priority_with_category(
+        &self,
+        path: &str,
+        category_weights: &crate::category::CategoryWeights,
+    ) -> (i32, crate::category::FileCategory) {
+        let category = crate::category::categorize_file(path);
+        let rule_priority = self.priority(path);
+        let category_offset = category_weights.get_offset(category);
+        let total_priority = rule_priority + category_offset;
+
+        debug!(
+            "File: {} | Category: {} | Rule priority: {} | Category offset: {} | Total: {}",
+            path,
+            category.name(),
+            rule_priority,
+            category_offset,
+            total_priority
+        );
+
+        (total_priority, category)
+    }
+}
+
 /// Determine final priority of a file by scanning the priority list
 /// in descending order of score.
 pub fn get_file_priority(path: &str, rules: &[PriorityRule]) -> i32 {
-    let mut priority = 0;
-    for rule in rules {
-        if let Ok(re) = regex::Regex::new(&rule.pattern) {
-            if re.is_match(path) {
-                priority += rule.score;
-            }
-        }
-    }
-    priority
+    CompiledPriorityRules::new(rules).priority(path)
 }
 
 /// Calculate file priority including category-based offset
@@ -30,21 +75,7 @@ pub fn get_file_priority_with_category(
     rules: &[PriorityRule],
     category_weights: &crate::category::CategoryWeights,
 ) -> (i32, crate::category::FileCategory) {
-    let category = crate::category::categorize_file(path);
-    let rule_priority = get_file_priority(path, rules);
-    let category_offset = category_weights.get_offset(category);
-    let total_priority = rule_priority + category_offset;
-
-    debug!(
-        "File: {} | Category: {} | Rule priority: {} | Category offset: {} | Total: {}",
-        path,
-        category.name(),
-        rule_priority,
-        category_offset,
-        total_priority
-    );
-
-    (total_priority, category)
+    CompiledPriorityRules::new(rules).priority_with_category(path, category_weights)
 }
 
 /// Rank-based approach to compute how "recent" each file is (0=oldest, 1=newest).

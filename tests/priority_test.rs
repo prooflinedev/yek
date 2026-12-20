@@ -729,3 +729,41 @@ fn test_get_recent_commit_times_git_with_submodules() {
     // Should handle repos with submodules configuration
     assert!(times.is_none() || times.unwrap().is_empty());
 }
+
+#[test]
+fn test_compiled_priority_rules_matches_get_file_priority() {
+    use yek::category::{CategoryWeights, FileCategory};
+    use yek::priority::{
+        get_file_priority, get_file_priority_with_category, CompiledPriorityRules, PriorityRule,
+    };
+
+    let rules = vec![
+        PriorityRule {
+            pattern: r"^src/".to_string(),
+            score: 10,
+        },
+        PriorityRule {
+            pattern: r"\.rs$".to_string(),
+            score: 5,
+        },
+        PriorityRule {
+            pattern: r"[invalid".to_string(),
+            score: 100,
+        },
+    ];
+    let compiled = CompiledPriorityRules::new(&rules);
+    let weights = CategoryWeights::default();
+
+    for path in ["src/main.rs", "tests/lib.rs", "README.md"] {
+        assert_eq!(compiled.priority(path), get_file_priority(path, &rules));
+        assert_eq!(
+            compiled.priority_with_category(path, &weights),
+            get_file_priority_with_category(path, &rules, &weights)
+        );
+    }
+    assert_eq!(compiled.priority("src/main.rs"), 15);
+    assert_eq!(
+        compiled.priority_with_category("src/main.rs", &weights).1,
+        FileCategory::Source
+    );
+}

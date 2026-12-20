@@ -2,6 +2,7 @@ use crate::{
     models::{
         InputConfig, OutputConfig, ProcessedFile, ProcessingConfig, ProcessingStats, RepositoryInfo,
     },
+    priority::CompiledPriorityRules,
     repository::{FileSystem, RepositoryFactory},
 };
 use anyhow::{anyhow, Result};
@@ -270,6 +271,7 @@ impl FileDiscoveryStage {
     ) -> Result<Vec<ProcessedFile>> {
         // eprintln!("DEBUG: discover_files_in_path called with: {}", path.display());
         let mut files = Vec::new();
+        let compiled_rules = CompiledPriorityRules::new(&context.processing_config.priority_rules);
 
         // First, expand glob patterns
         let expanded_paths = self.expand_globs(path)?;
@@ -281,7 +283,7 @@ impl FileDiscoveryStage {
                 // Single file
                 // eprintln!("DEBUG: Processing single file: {}", expanded_path.display());
                 if let Ok(processed_file) =
-                    self.process_single_file(&expanded_path, repo_info, context)
+                    self.process_single_file(&expanded_path, repo_info, context, &compiled_rules)
                 {
                     // eprintln!("DEBUG: Successfully processed file: {} with content length: {}", processed_file.rel_path, processed_file.content.len());
                     files.push(processed_file);
@@ -291,7 +293,13 @@ impl FileDiscoveryStage {
             } else if context.file_system.is_directory(&expanded_path) {
                 // Directory - walk recursively
                 // eprintln!("DEBUG: Processing directory: {}", expanded_path.display());
-                self.walk_directory(&expanded_path, repo_info, context, &mut files)?;
+                self.walk_directory(
+                    &expanded_path,
+                    repo_info,
+                    context,
+                    &compiled_rules,
+                    &mut files,
+                )?;
             } else {
                 // eprintln!("DEBUG: Path is neither file nor directory: {}", expanded_path.display());
             }
@@ -305,6 +313,7 @@ impl FileDiscoveryStage {
         file_path: &Path,
         repo_info: &RepositoryInfo,
         context: &ProcessingContext,
+        compiled_rules: &CompiledPriorityRules,
     ) -> Result<ProcessedFile> {
         // eprintln!("DEBUG: process_single_file called for: {}", file_path.display());
         // Check if file should be ignored
@@ -355,7 +364,7 @@ impl FileDiscoveryStage {
         };
 
         // Calculate priority
-        let priority = self.calculate_priority(&rel_path, repo_info, context);
+        let priority = self.calculate_priority(&rel_path, repo_info, context, compiled_rules);
 
         Ok(ProcessedFile::new(rel_path, content, priority, 0))
     }
@@ -520,17 +529,9 @@ impl FileDiscoveryStage {
         rel_path: &str,
         repo_info: &RepositoryInfo,
         context: &ProcessingContext,
+        compiled_rules: &CompiledPriorityRules,
     ) -> i32 {
-        let mut priority = 0;
-
-        // Apply priority rules
-        for rule in &context.processing_config.priority_rules {
-            if let Ok(regex) = regex::Regex::new(&rule.pattern) {
-                if regex.is_match(rel_path) {
-                    priority += rule.score;
-                }
-            }
-        }
+        let mut priority = compiled_rules.priority(rel_path);
 
         // Apply git boost if available
         if let Some(commit_time) = repo_info.commit_times.get(rel_path) {
@@ -569,6 +570,7 @@ impl FileDiscoveryStage {
         dir_path: &Path,
         repo_info: &RepositoryInfo,
         context: &ProcessingContext,
+        compiled_rules: &CompiledPriorityRules,
         files: &mut Vec<ProcessedFile>,
     ) -> Result<()> {
         let entries = context.file_system.read_directory(dir_path)?;
@@ -578,10 +580,11 @@ impl FileDiscoveryStage {
 
             if context.file_system.is_directory(entry_path) {
                 // Recurse into subdirectory
-                self.walk_directory(entry_path, repo_info, context, files)?;
+                self.walk_directory(entry_path, repo_info, context, compiled_rules, files)?;
             } else if context.file_system.is_file(entry_path) {
                 // Process file
-                if let Ok(processed_file) = self.process_single_file(entry_path, repo_info, context)
+                if let Ok(processed_file) =
+                    self.process_single_file(entry_path, repo_info, context, compiled_rules)
                 {
                     files.push(processed_file);
                 }
